@@ -95,7 +95,7 @@ const client = new RosettaClient({
   network: 'devnet',          // or 'mainnet', or a full NetworkIdentifier
   retries: 5,                  // default 3
   retryDelayMs: 10_000,        // default 5000
-  timeoutMs: 60_000,           // default 30000
+  timeoutMs: 60_000,           // default 30000, per attempt, headers and body
   headers: { 'x-api-key': process.env.API_KEY },
 });
 ```
@@ -120,6 +120,10 @@ try {
 ```
 
 Retry policy: transport errors, 5xx, and `retriable: true` Rosetta errors are retried up to `retries` times with `retryDelayMs` backoff. 4xx Rosetta errors with `retriable: false` are not retried — they're deterministic.
+
+`constructionSubmit` is the exception for 5xx: once the server has answered, a 5xx or a body that stalls is thrown at once instead of retried, because the node may already have accepted the transaction (a proxy can return 502/504 after that, and a resubmit then fails as a duplicate). Check the transaction hash (`constructionHash`, then `mempoolTransaction` or `searchTransactions`) before you submit again.
+
+`timeoutMs` is per attempt and covers the whole response, headers and body. A large `/block` or `/search/transactions` response on a slow link needs a higher value.
 
 ## Construction flow with `mina-signer`
 

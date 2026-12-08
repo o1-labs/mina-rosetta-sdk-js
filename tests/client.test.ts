@@ -181,8 +181,14 @@ test('retriable: true Rosetta errors do retry', async () => {
 });
 
 test('5xx with no JSON body retries then surfaces HttpError', async () => {
-  const f: typeof fetch = async () =>
-    new Response('upstream broken', { status: 502, statusText: 'Bad Gateway' });
+  let calls = 0;
+  const f: typeof fetch = async () => {
+    calls++;
+    return new Response('upstream broken', {
+      status: 502,
+      statusText: 'Bad Gateway',
+    });
+  };
   const client = new RosettaClient({
     baseUrl: 'http://x',
     retries: 2,
@@ -196,6 +202,203 @@ test('5xx with no JSON body retries then surfaces HttpError', async () => {
       return true;
     },
   );
+  assert.equal(calls, 2);
+});
+
+test('5xx with an HTML body is retried and the next answer is returned', async () => {
+  let calls = 0;
+  const f = fakeFetch([
+    () => {
+      calls++;
+      return new Response('<html><body>502 Bad Gateway</body></html>', {
+        status: 502,
+        statusText: 'Bad Gateway',
+        headers: { 'content-type': 'text/html' },
+      });
+    },
+    () => {
+      calls++;
+      return json({
+        current_block_identifier: { index: 7, hash: 'h' },
+        current_block_timestamp: 1700000000000,
+        genesis_block_identifier: { index: 0, hash: 'g' },
+        peers: [],
+      });
+    },
+  ]);
+  const client = new RosettaClient({
+    baseUrl: 'http://x',
+    retries: 2,
+    retryDelayMs: 0,
+    fetch: f,
+  });
+  const status = await client.networkStatus();
+  assert.equal(status.current_block_identifier.index, 7);
+  assert.equal(calls, 2);
+});
+
+test('4xx with a non-JSON body fails at once with HttpError', async () => {
+  let calls = 0;
+  const f: typeof fetch = async () => {
+    calls++;
+    return new Response('<html>Forbidden</html>', {
+      status: 403,
+      statusText: 'Forbidden',
+    });
+  };
+  const client = new RosettaClient({
+    baseUrl: 'http://x',
+    retries: 3,
+    retryDelayMs: 0,
+    fetch: f,
+  });
+  await assert.rejects(() => client.networkStatus(), HttpError);
+  assert.equal(calls, 1);
+});
+
+test('2xx with a non-JSON body fails with HttpError', async () => {
+  const f: typeof fetch = async () => new Response('not json', { status: 200 });
+  const client = new RosettaClient({
+    baseUrl: 'http://x',
+    retries: 3,
+    retryDelayMs: 0,
+    fetch: f,
+  });
+  await assert.rejects(() => client.networkStatus(), HttpError);
+});
+
+test(
+  'the timeout covers a body that never finishes',
+  { timeout: 5_000 },
+  async () => {
+    const f: typeof fetch = async (_url, init) => stalledBody(init);
+    const client = new RosettaClient({
+      baseUrl: 'http://x',
+      retries: 1,
+      timeoutMs: 50,
+      fetch: f,
+    });
+    await assert.rejects(() => client.networkStatus(), ConnectionError);
+  },
+);
+
+// Headers arrive, then the body stalls until the request is aborted.
+function stalledBody(init?: RequestInit): Response {
+  const signal = init?.signal;
+  const body = new ReadableStream({
+    start(controller) {
+      signal?.addEventListener('abort', () => controller.error(signal.reason));
+    },
+  });
+  return new Response(body, { status: 200 });
+}
+
+test(
+  'a stalled body is retried and the next answer is returned',
+  { timeout: 5_000 },
+  async () => {
+    let calls = 0;
+    const f: typeof fetch = async (_url, init) => {
+      calls++;
+      if (calls === 1) return stalledBody(init);
+      return json({
+        current_block_identifier: { index: 9, hash: 'h' },
+        current_block_timestamp: 1700000000000,
+        genesis_block_identifier: { index: 0, hash: 'g' },
+        peers: [],
+      });
+    };
+    const client = new RosettaClient({
+      baseUrl: 'http://x',
+      retries: 2,
+      retryDelayMs: 0,
+      timeoutMs: 50,
+      fetch: f,
+    });
+    const status = await client.networkStatus();
+    assert.equal(status.current_block_identifier.index, 9);
+    assert.equal(calls, 2);
+  },
+);
+
+test('constructionSubmit does not retry a 5xx', async () => {
+  let calls = 0;
+  const f: typeof fetch = async () => {
+    calls++;
+    return new Response('<html>504 Gateway Time-out</html>', {
+      status: 504,
+      statusText: 'Gateway Time-out',
+    });
+  };
+  const client = new RosettaClient({
+    baseUrl: 'http://x',
+    retries: 3,
+    retryDelayMs: 0,
+    fetch: f,
+  });
+  await assert.rejects(() => client.constructionSubmit('signed'), HttpError);
+  assert.equal(calls, 1);
+});
+
+test(
+  'constructionSubmit does not retry a stalled body',
+  { timeout: 5_000 },
+  async () => {
+    let calls = 0;
+    const f: typeof fetch = async (_url, init) => {
+      calls++;
+      return stalledBody(init);
+    };
+    const client = new RosettaClient({
+      baseUrl: 'http://x',
+      retries: 3,
+      retryDelayMs: 0,
+      timeoutMs: 50,
+      fetch: f,
+    });
+    await assert.rejects(
+      () => client.constructionSubmit('signed'),
+      (err: unknown) => {
+        assert.ok(err instanceof ConnectionError);
+        assert.equal(err.attempts, 1);
+        return true;
+      },
+    );
+    assert.equal(calls, 1);
+  },
+);
+
+test('constructionSubmit still retries a retriable: true Rosetta error', async () => {
+  const f = fakeFetch([
+    json(
+      { code: 1, message: 'node busy', retriable: true },
+      { status: 500 },
+    ),
+    json({ transaction_identifier: { hash: '5JuTx' } }),
+  ]);
+  const client = new RosettaClient({
+    baseUrl: 'http://x',
+    retries: 2,
+    retryDelayMs: 0,
+    fetch: f,
+  });
+  const result = await client.constructionSubmit('signed');
+  assert.equal(result.transaction_identifier.hash, '5JuTx');
+});
+
+test('constructionSubmit still retries when the server was never reached', async () => {
+  const f = fakeFetch([
+    new TypeError('connect ECONNREFUSED'),
+    json({ transaction_identifier: { hash: '5JuTx' } }),
+  ]);
+  const client = new RosettaClient({
+    baseUrl: 'http://x',
+    retries: 2,
+    retryDelayMs: 0,
+    fetch: f,
+  });
+  const result = await client.constructionSubmit('signed');
+  assert.equal(result.transaction_identifier.hash, '5JuTx');
 });
 
 test('transport error retries then surfaces ConnectionError', async () => {

@@ -60,13 +60,23 @@ export interface ClientConfig {
   retries?: number;
   /** Milliseconds between retries. Default 5000. */
   retryDelayMs?: number;
-  /** Per-request timeout in ms. Default 30000. */
+  /**
+   * Per-attempt timeout in ms. Default 30000. It covers the whole response,
+   * headers and body, so raise it for large `/block` or
+   * `/search/transactions` responses on a slow link.
+   */
   timeoutMs?: number;
   /** Extra headers attached to every request. */
   headers?: Record<string, string>;
   /** Override fetch (testing). Defaults to global fetch. */
   fetch?: typeof fetch;
 }
+
+// Endpoints where a second attempt can repeat an action the node already
+// took. Once the server has answered, a 5xx or a stalled body on these is
+// reported instead of retried: a proxy can return 502/504 after the node
+// accepted the transaction, and a resubmit then fails as a duplicate.
+const NO_RETRY_AFTER_RESPONSE = new Set(['/construction/submit']);
 
 const DEFAULTS = {
   retries: 3,
@@ -118,17 +128,21 @@ export class RosettaClient {
   /**
    * POST `body` to `endpoint`, returning the parsed JSON response.
    * Retries transport failures, 5xx, and `retriable: true` Rosetta errors.
+   * On `/construction/submit`, a 5xx or a stalled body is not retried once the
+   * server has answered (see `NO_RETRY_AFTER_RESPONSE`).
    *
    * Public so consumers can hit Mina-specific endpoints we haven't typed yet
    * (e.g. future `/call` methods) through the same retry path.
    */
   async post<T>(endpoint: string, body: unknown): Promise<T> {
     const url = `${this.#baseUrl}${endpoint}`;
+    const retryAfterResponse = !NO_RETRY_AFTER_RESPONSE.has(endpoint);
     let lastError: unknown;
 
     for (let attempt = 1; attempt <= this.#retries; attempt++) {
       const controller = new AbortController();
       const timer = setTimeout(() => controller.abort(), this.#timeoutMs);
+      let answered = false;
 
       try {
         const resp = await this.#fetch(url, {
@@ -141,15 +155,23 @@ export class RosettaClient {
           body: JSON.stringify(body),
           signal: controller.signal,
         });
+        answered = true;
+        // The timeout also covers reading the body: a server can send the
+        // headers and then stall.
+        const text = await resp.text();
         clearTimeout(timer);
 
-        const text = await resp.text();
         let parsed: unknown;
         try {
           parsed = text.length > 0 ? JSON.parse(text) : undefined;
         } catch {
-          // Non-JSON response — surface as HttpError, no retry.
-          throw new HttpError(endpoint, resp.status, resp.statusText, text);
+          // A successful response must be JSON. A failed one may not be, e.g.
+          // a proxy's HTML 502/504 page while the node restarts: leave it to
+          // the status handling below, which retries 5xx.
+          if (resp.ok) {
+            throw new HttpError(endpoint, resp.status, resp.statusText, text);
+          }
+          parsed = undefined;
         }
 
         if (!resp.ok) {
@@ -163,7 +185,11 @@ export class RosettaClient {
             throw new RosettaApiError(endpoint, resp.status, parsed);
           }
           // Generic HTTP failure — retry 5xx, fail fast on 4xx.
-          if (resp.status >= 500 && attempt < this.#retries) {
+          if (
+            resp.status >= 500 &&
+            retryAfterResponse &&
+            attempt < this.#retries
+          ) {
             lastError = new HttpError(endpoint, resp.status, resp.statusText, text);
             await sleep(this.#retryDelayMs);
             continue;
@@ -178,6 +204,9 @@ export class RosettaClient {
           throw err;
         }
         lastError = err;
+        if (answered && !retryAfterResponse) {
+          throw new ConnectionError(endpoint, attempt, err);
+        }
         if (attempt < this.#retries) {
           await sleep(this.#retryDelayMs);
         }
