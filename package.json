@@ -1,6 +1,6 @@
 {
   "name": "@o1-labs/mina-rosetta-sdk",
-  "version": "0.0.2",
+  "version": "0.1.0",
   "description": "TypeScript SDK for the Mina Rosetta (Coinbase Mesh) endpoints — Data + Construction APIs, complements mina-signer",
   "repository": {
     "type": "git",
